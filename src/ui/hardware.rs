@@ -59,6 +59,8 @@ pub(super) struct Browser {
     pub fan_sessions: crate::catalog::vent::session::Active,
     pub polling: std::collections::BTreeMap<u16, Vec<crate::catalog::polling::Status>>,
     pub selected: Option<u16>,
+    // Only an automatic selection may follow a cable that arrives later.
+    discovered_selection: Option<u16>,
     queued: Option<u16>,
     // A hotplug can arrive during a save. Consume a new connection once,
     // when the previous operation has finished. Never reopen on every scan.
@@ -143,17 +145,34 @@ impl Browser {
             &self.batteries,
         )
     }
-    // A dongle stays enumerated while its device runs on the cable, but it
-    // no longer answers. Never pick it over that cable by default.
+    // A keyboard or mouse can leave its idle dongle enumerated while on
+    // USB. Audio receivers may have independent controls (e.g. Kraken V4
+    // Pro). Dedicated routes and children of shared receivers are separate.
+    fn cable_for_wireless(&self, pid: u16) -> Option<u16> {
+        let p = PRODUCTS.get(&pid)?;
+        if !matches!(p.family, "Keyboard" | "Mouse")
+            || !matches!(p.variant, "Receiver" | "BLE")
+            || p.dedicated()
+            || self.radios.contains_key(&pid)
+        {
+            return None;
+        }
+        let main = PRODUCTS.get(&p.model)?;
+        (main.variant == "Main"
+            && !main.bluetooth
+            && !main.dedicated()
+            && main.has_hardware()
+            && !self.radios.contains_key(&main.pid)
+            && self.connected.contains(&main.pid)
+            // A radio-only device can call its dongle Main. A BLE
+            // sibling alone is not evidence of a cable connection.
+            && (p.variant == "Receiver"
+                || PRODUCTS.values().any(|q| q.model == p.model && q.variant == "Receiver")))
+        .then_some(main.pid)
+    }
     pub(super) fn receiver_beside_cable(&self, pid: u16) -> bool {
-        PRODUCTS.get(&pid).is_some_and(|p| {
-            p.variant == "Receiver"
-                && self.connected.iter().any(|id| {
-                    PRODUCTS
-                        .get(id)
-                        .is_some_and(|q| q.model == p.model && q.variant == "Main" && !q.bluetooth)
-                })
-        })
+        PRODUCTS.get(&pid).is_some_and(|p| p.variant == "Receiver")
+            && self.cable_for_wireless(pid).is_some()
     }
     // A model can expose several connection IDs. Keep the current transport
     // when possible, then prefer a connected one over the offline editor.
@@ -171,7 +190,7 @@ impl Browser {
                     .iter()
                     .copied()
                     .filter(usable)
-                    .min_by_key(|&pid| (self.receiver_beside_cable(pid), pid))
+                    .min_by_key(|&pid| (self.cable_for_wireless(pid).is_some(), pid))
             })
             .or(current)
             .or_else(|| Some(model).filter(usable))
@@ -293,6 +312,7 @@ impl Browser {
                     self.discovered(Ok(data.usb));
                 } else {
                     self.connected = data.usb;
+                    self.choose_default();
                 }
                 #[cfg(target_os = "linux")]
                 {
@@ -368,12 +388,35 @@ impl Browser {
             self.message = e;
             vec![]
         });
-        if self.selected.is_none() {
-            self.selected = self
-                .connected
+        self.choose_default();
+    }
+    fn choose_default(&mut self) {
+        if self.selected != self.discovered_selection || self.connected.is_empty() {
+            return;
+        }
+        let Some(pid) = self.selected.or_else(|| self.connected.first().copied()) else {
+            return;
+        };
+        let mut next = self.cable_for_wireless(pid).unwrap_or(pid);
+        if !self.connected.contains(&next)
+            && let Some(p) = PRODUCTS.get(&pid)
+            && !p.dedicated()
+            && matches!(p.family, "Keyboard" | "Mouse")
+            && let Some(online) = self.profile_connection(p.model)
+            && self.connected.contains(&online)
+        {
+            next = online;
+        }
+        if self.selected != Some(next) {
+            if self
+                .readings
                 .iter()
-                .copied()
-                .find(|&pid| !self.receiver_beside_cable(pid))
+                .any(|(_, saved, edit)| saved.as_ref().ok() != edit.as_ref())
+            {
+                return;
+            }
+            self.select(next);
+            self.discovered_selection = Some(next);
         }
     }
     pub fn received(&mut self, pid: u16, result: Result<Readings, String>) {
@@ -504,6 +547,7 @@ impl Browser {
         self.select(crate::catalog::display::FAST);
     }
     pub fn select(&mut self, pid: u16) {
+        self.discovered_selection = None;
         if self.selected != Some(pid) {
             self.queued = None;
             self.message.clear();
@@ -5507,14 +5551,26 @@ mod tests {
     #[test]
     fn a_dongle_is_not_the_default_while_the_cable_is_connected() {
         const MODEL: u16 = 0x298;
-        for connected in [vec![0x296, 0x298], vec![0x298, 0x296]] {
-            let mut browser = Browser::default();
-            browser.discovered(Ok(connected));
-            assert_eq!(browser.selected, Some(0x298));
-            assert_eq!(browser.profile_connection(MODEL), Some(0x298));
+        for receiver in PRODUCTS.values().filter(|p| {
+            p.variant == "Receiver"
+                && !p.dedicated()
+                && matches!(p.family, "Keyboard" | "Mouse")
+                && PRODUCTS[&p.model].has_hardware()
+        }) {
+            let (radio, cable) = (receiver.pid, receiver.model);
+            for connected in [vec![radio, cable], vec![cable, radio]] {
+                let mut browser = Browser::default();
+                browser.discovered(Ok(connected));
+                assert!(browser.receiver_beside_cable(radio), "{radio:04X}");
+                assert_eq!(browser.selected, Some(cable));
+                assert_eq!(browser.profile_connection(cable), Some(cable));
+                browser.select(radio);
+                assert_eq!(browser.profile_connection(cable), Some(radio));
+            }
         }
         let mut browser = Browser::default();
-        browser.discovered(Ok(vec![0x46, 0x296, 0x298]));
+        browser.discovered(Ok(vec![0x46, 0x296, 0x297, 0x298]));
+        assert_eq!(browser.selected, Some(0x46));
         assert_eq!(browser.profile_connection(MODEL), Some(0x298));
         // Choosing the dongle by hand still works.
         browser.select(0x296);
@@ -5524,6 +5580,68 @@ mod tests {
         wireless.discovered(Ok(vec![0x296]));
         assert_eq!(wireless.selected, Some(0x296));
         assert_eq!(wireless.profile_connection(MODEL), Some(0x296));
+    }
+
+    #[test]
+    fn a_later_cable_only_replaces_an_automatic_selection() {
+        let mut browser = Browser::default();
+        let scan = |usb| {
+            Ok(crate::worker::Inventory {
+                usb,
+                ..Default::default()
+            })
+        };
+        browser.refresh(scan(vec![0x296]), true);
+        browser.refresh(scan(vec![0x296, 0x297, 0x298]), false);
+        assert_eq!(browser.selected, Some(0x298));
+        browser.refresh(scan(vec![0x296]), false);
+        assert_eq!(browser.selected, Some(0x296));
+        // Re-selecting the same endpoint is an explicit choice too.
+        browser.select(0x296);
+        browser.refresh(scan(vec![0x296, 0x298]), false);
+        assert_eq!(browser.selected, Some(0x296));
+        assert_eq!(browser.profile_connection(0x298), Some(0x296));
+        browser.refresh(scan(vec![0x298]), false);
+        assert_eq!(browser.profile_connection(0x298), Some(0x298));
+
+        let mut editing = Browser::default();
+        editing.refresh(scan(vec![0x296]), true);
+        editing.received(
+            0x296,
+            Ok(vec![(Control::Sleep(0x9f), Ok(Value::Sleep(300)))]),
+        );
+        editing.readings[0].2 = Some(Value::Sleep(600));
+        editing.refresh(scan(vec![0x296, 0x298]), false);
+        assert_eq!(editing.selected, Some(0x296));
+        assert_eq!(editing.readings[0].2, Some(Value::Sleep(600)));
+    }
+
+    #[test]
+    fn unrelated_receivers_and_paired_children_remain_available() {
+        for (radio, other) in [
+            (0x0568, 0x0567),
+            (0x0a59, 0x0a57),
+            (DONGLE, WIRED),
+            (0x0296, 0x0292),
+            (0x0061, 0x0062),
+            (0x0248, 0x0249),
+        ] {
+            let mut browser = Browser::default();
+            browser.discovered(Ok(vec![radio, other]));
+            assert_eq!(browser.selected, Some(radio));
+            assert!(!browser.receiver_beside_cable(radio));
+        }
+        let mut browser = Browser::default();
+        browser.refresh(
+            Ok(crate::worker::Inventory {
+                usb: vec![DOCK],
+                radios: [(0x0296, DOCK)].into(),
+                ..Default::default()
+            }),
+            true,
+        );
+        assert_eq!(browser.profile_connection(0x0298), Some(0x0296));
+        assert!(!browser.receiver_beside_cable(0x0296));
     }
 
     #[test]

@@ -524,6 +524,16 @@ pub enum Program {
     Zones(BTreeMap<u8, Light>),
 }
 impl Program {
+    /// Startup permission applies to a saved timeline on one output. Never
+    /// open a key, audio or screen sampler through a startup selection.
+    pub fn startup_safe(&self, target: Output) -> bool {
+        let program = self.for_output(target);
+        matches!(program.as_ref(), Self::Layers(t)
+            if t.validate().is_ok()
+                && !t.reactive()
+                && !program.audio()
+                && t.layers.iter().all(|l| l.quick.is_none() && l.projection.is_none()))
+    }
     pub fn for_output(&self, target: Output) -> std::borrow::Cow<'_, Self> {
         if let Self::Layers(t) = self
             && let std::borrow::Cow::Owned(selected) = t.selected(target)
@@ -602,6 +612,18 @@ impl TryFrom<String> for Output {
     }
 }
 impl Output {
+    /// The SDK may already have a frame for this output before the next
+    /// worker tick has opened its player.
+    pub fn game_pending(self, frames: &crate::chroma::Snapshot) -> bool {
+        use crate::chroma::Kind;
+        match self {
+            Self::Mouse => frames.get(Kind::Mouse).is_some(),
+            Self::Dock => frames.get(Kind::Link).is_some(),
+            Self::Product(model) => crate::catalog::PRODUCTS
+                .get(&model)
+                .is_some_and(|p| frames.product(p).is_some()),
+        }
+    }
     pub fn model(id: u16) -> Self {
         match id {
             crate::model::WIRED => Self::Mouse,
@@ -681,22 +703,81 @@ pub struct Request {
 mod tests {
     use super::*;
     #[test]
-    fn starlight_neighbors_twinkle_on_their_own() {
+    fn startup_checks_the_routed_timeline_without_enabling_samplers() {
+        let safe = |t: &Timeline| Program::Layers(t.clone()).startup_safe(Output::Mouse);
+        assert!(!Program::Preset(Light::default()).startup_safe(Output::Mouse));
+        let mut t = Timeline::default();
+        assert!(safe(&t));
+        for kind in [Kind::Audio, Kind::Reactive] {
+            let mut sampler = Layer::new(kind, t.length);
+            sampler.target = Some(Output::Dock);
+            t.layers.push(sampler);
+            assert!(safe(&t));
+            assert!(!Program::Layers(t.clone()).startup_safe(Output::Dock));
+            t.layers[1].target = None;
+            assert!(!safe(&t));
+            t.layers.pop();
+        }
+        let mut quick = t.layers[0].clone();
+        quick.visible = false;
+        quick.quick = Some(quick::Live::default());
+        t.layers.push(quick);
+        assert!(!safe(&t));
+        t.layers.pop();
+        t.length = 0;
+        assert!(!safe(&t));
+    }
+    #[test]
+    fn starlight_neighbors_twinkle_on_their_own() -> Result<()> {
         let mut layer = Layer::new(Kind::Starlight, 4000);
         layer.stops = BTreeMap::from([(0, [255; 3]), (1000, [255; 3])]);
-        let (mut lit, mut together) = (0, 0);
-        for step in 0..200 {
-            let on = |index| layer.sample(step as f32 / 200., index, None, 0.).unwrap()[0] > 100;
-            for index in 1..100 {
-                if on(index) {
-                    lit += 1;
-                    together += u32::from(on(index + 1));
+        assert_eq!(scatter(0), [0.; 2]);
+        // Sample the device renderer at its nominal 100 ms cadence. Key
+        // IDs are sparse and repeat across editions, so retain each trace
+        // only once, with horizontal and vertical neighbors from real maps.
+        let mut traces = BTreeMap::<u16, [u8; 40]>::new();
+        let mut neighbors = BTreeSet::new();
+        for model in layout::models() {
+            for (id, map) in layout::variants(model).filter(|(_, map)| map.frames) {
+                let cells = map.all();
+                layer.target = Some(Output::Product(model));
+                layer.pixels = Some(layout::Selection {
+                    layout: id,
+                    cells: cells.clone(),
+                });
+                let t = Timeline {
+                    layers: vec![layer.clone()],
+                    ..Default::default()
+                };
+                t.validate()?;
+                for cell in map.visible() {
+                    let i = cell.id;
+                    let sample = |ms| t.pixel(ms, cell.region, map, cell, 0.).unwrap()[0];
+                    let trace = traces
+                        .entry(i)
+                        .or_insert_with(|| std::array::from_fn(|n| sample(n as u32 * 100)));
+                    assert_eq!(trace[7], sample(700));
+                    for delta in [1, 256] {
+                        if cells.contains(&(i + delta)) {
+                            neighbors.insert((i, i + delta));
+                        }
+                    }
                 }
             }
         }
-        // Keys still light, and a lit key says little about the one beside it.
-        assert!(lit > 500, "{lit}");
-        assert!(together * 4 < lit, "{together} of {lit}");
+        assert_eq!(traces.values().collect::<BTreeSet<_>>().len(), traces.len());
+        assert!(traces.values().all(|v| v.iter().any(|&n| n > 50)));
+        let (mut lit, mut together) = (0, 0);
+        for (a, b) in neighbors {
+            for (&x, &y) in traces[&a].iter().zip(&traces[&b]) {
+                if x > 100 {
+                    lit += 1;
+                    together += u32::from(y > 100);
+                }
+            }
+        }
+        assert!(lit > 0 && together * 4 < lit, "{together} of {lit}");
+        Ok(())
     }
     #[test]
     fn layer_routes_distinguish_equal_zone_ids_without_mutating_the_source() {
