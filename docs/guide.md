@@ -389,7 +389,13 @@ If you remove the profile open in the dedicated mouse or dock editor, that edito
 
 ## Lighting at startup
 
-Studio scenes play while UnSynapsed runs. To start one automatically, save the timeline in **Studio** and check **Play on … when UnSynapsed opens** for each device. The device keeps its stored lighting while the app is closed. Turn on start at login as well to have the scene after signing in.
+1. Save a timeline in **Gamer Room**. If you switch away from an unnamed timeline, you can name it in the save prompt.
+2. Choose the device and profile you want to use. Open its **Lighting** page and select **Advanced Effects** where available. Pick a compatible timeline and choose **Play** to try it. Playback runs in UnSynapsed and leaves the device’s stored effect intact.
+3. Check **Play on … when UnSynapsed opens** for each device you want to start automatically. You can also change this setting in Studio with the saved timeline open. For playback after signing in, enable **Settings > UnSynapsed > Start UnSynapsed when I sign in**.
+
+UnSynapsed checks the device, connection, profile and active slot before starting. It skips playback if the device is busy with a game, a lighting rule or another effect. **Stop** ends playback for this session. Clear the checkbox to cancel future starts. You can clear it in Studio even with the device unplugged.
+
+Start **Audio Meter** and **Reactive** manually. Startup playback never opens an audio or key listener or shares your screen.
 
 ## Linked Games
 

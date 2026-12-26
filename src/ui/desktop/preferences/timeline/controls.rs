@@ -21,7 +21,7 @@ impl Preferences {
     fn remove_timeline(&mut self, name: &str) {
         self.timelines.remove(name);
         self.hue.retarget(name, None);
-        self.startup_lighting.retain(|_, s| s != name);
+        self.startup_lighting.retain(|_, s| s.name != name);
         self.global.retain(|link| !link.uses_scene(name));
         for game in self.games.values_mut() {
             game.scenes.retain(|_, s| s != name);
@@ -38,8 +38,8 @@ impl Preferences {
                 "The original timeline has changed."
             );
             self.hue.retarget(old, Some(name));
-            for scene in self.startup_lighting.values_mut().filter(|s| *s == old) {
-                *scene = name.into();
+            for scene in self.startup_lighting.values_mut().filter(|s| s.name == old) {
+                scene.name = name.into();
             }
             for link in &mut self.global {
                 link.rename_scene(old, name);
@@ -50,6 +50,9 @@ impl Preferences {
                 }
             }
         }
+        self.startup_lighting.retain(|&target, s| {
+            s.name != name || Program::Layers(e.draft.clone()).startup_safe(target)
+        });
         self.timelines.insert(name.into(), e.draft.clone());
         Ok(())
     }
@@ -134,6 +137,10 @@ impl Editor {
     }
 }
 impl App {
+    pub(in crate::ui) fn studio_modal_open(&self) -> bool {
+        let studio = &self.desk.prefs.studio;
+        studio.pending.is_some() || studio.files.is_some()
+    }
     pub(in crate::ui) fn studio_dirty(&self) -> bool {
         self.desk.prefs.studio.changed(&self.desk.prefs.data)
     }
@@ -215,6 +222,9 @@ impl App {
         self.desk.prefs.studio.pending = Some(Intent::Exit);
     }
     pub(in crate::ui) fn studio_dialog(&mut self, ctx: &Context) {
+        if self.desk.message.is_some() {
+            return;
+        }
         if self.desk.prefs.studio.pending.is_none() {
             self.lighting_files(ctx);
         }
@@ -225,7 +235,7 @@ impl App {
             let prefs = &mut self.desk.prefs;
             let state = &mut prefs.studio;
             let m = Modal::new(Id::new("studio-change")).show(ctx, |ui| {
-                ui.set_width(420.);
+                ui.set_width((ctx.content_rect().width() - 48.).clamp(180., 420.));
                 if let Intent::Delete(name) = &action {
                     heading(ui, tr("Remove timeline"));
                     ui.label(trf!("Remove “{0}” and its game and shortcut links? Unsaved edits to this timeline will be discarded.", name));
@@ -236,21 +246,19 @@ impl App {
                 } else {
                     heading(ui, tr("Save lighting changes?"));
                     ui.label(tr("The current Studio timeline has unsaved changes."));
-                    // A new timeline has no name yet. Ask for it here, so that
-                    // saving does not abandon what the user was switching to.
-                    let mut entered = false;
-                    if state.loaded.is_none() {
-                        let field = title_field(ui, &mut state.name, "Timeline name", 260.);
-                        entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        if !entered && ui.memory(|m| m.focused().is_none()) {
-                            field.request_focus();
-                        }
+                    // Let the user name a new draft or correct a conflicting
+                    // rename without abandoning the requested switch or exit.
+                    let width = ui.available_width().min(260.);
+                    let field = title_field(ui, &mut state.name, "Timeline name", width);
+                    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if state.loaded.is_none() && !entered && ui.memory(|m| m.focused().is_none()) {
+                        field.request_focus();
                     }
                     let valid = state.validate(&prefs.data);
                     if let Err(e) = &valid {
                         caption(ui, notice(e.to_string()));
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         save = primary(ui, tr("Save"), valid.is_ok());
                         proceed = command(ui, tr("Discard changes")).clicked();
                         cancel = command(ui, tr("Cancel")).clicked();
@@ -260,7 +268,7 @@ impl App {
             });
             if proceed || save && self.store_timeline() {
                 self.studio_switch(action);
-            } else if !save && !cancel && !m.should_close() {
+            } else if !cancel && (save || !m.should_close()) {
                 self.desk.prefs.studio.pending = Some(action);
             }
         }
@@ -316,8 +324,8 @@ impl App {
             let program = Program::Layers(state.draft.clone());
             // Only a saved timeline can be found again at the next start.
             let saved = state.loaded.clone().filter(|_| !self.studio_dirty());
-            self.scene_play_controls(ui, &name, program.clone());
-            self.startup_lighting_controls(ui, saved, &program);
+            self.scene_play_controls(ui, &name, &program);
+            self.startup_lighting_controls(ui, saved.as_deref(), &program);
         }
         self.studio_ambient(ui, &positions);
     }
@@ -326,6 +334,56 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn grant(name: &str) -> Startup {
+        Startup {
+            name: name.into(),
+            endpoint: "test".into(),
+            profile: None,
+            local: false,
+            slot: Some(Slot::named(1, "Default")),
+        }
+    }
+
+    #[test]
+    fn a_scene_name_alone_or_a_preset_cannot_grant_startup_playback() {
+        let legacy = br#"{"language":"de","startup_lighting":{"Mouse":"Stars"}}"#;
+        let mut p = Preferences::decode(Some(legacy)).unwrap();
+        assert_eq!(p.language.as_deref(), Some("de"));
+        assert!(p.startup_lighting.is_empty());
+        p.startup_lighting.insert(Output::Mouse, grant("Stars"));
+        p.scenes.insert("Stars".into(), Light::default());
+        let bytes = serde_json::to_vec(&p).unwrap();
+        let clean = Preferences::decode(Some(&bytes)).unwrap();
+        assert!(clean.startup_lighting.is_empty());
+        assert!(clean.scenes.contains_key("Stars"));
+    }
+
+    #[test]
+    fn saving_an_input_layer_removes_only_affected_startup_grants() {
+        for kind in [Kind::Audio, Kind::Reactive] {
+            let mut p = Preferences::default();
+            let mut e = Editor::default();
+            e.load("Stars", Timeline::default());
+            p.timelines.insert("Stars".into(), e.draft.clone());
+            for target in [Output::Mouse, Output::Dock] {
+                p.startup_lighting.insert(target, grant("Stars"));
+            }
+            let mut input = Layer::new(kind, e.draft.length);
+            input.target = Some(Output::Mouse);
+            e.draft.layers.push(input);
+            p.write_timeline(&e).unwrap();
+            assert_eq!(p.startup_lighting, [(Output::Dock, grant("Stars"))].into());
+            // Also fail closed when the modified timeline is read from disk.
+            p.startup_lighting.insert(Output::Mouse, grant("Stars"));
+            let bytes = serde_json::to_vec(&p).unwrap();
+            let clean = Preferences::decode(Some(&bytes)).unwrap();
+            assert_eq!(
+                clean.startup_lighting,
+                [(Output::Dock, grant("Stars"))].into()
+            );
+        }
+    }
+
     #[test]
     fn renaming_preserves_links_and_a_collision_does_not_replace_another_timeline() {
         let mut p = Preferences::default();
@@ -340,7 +398,7 @@ mod tests {
             .scenes
             .insert(Output::Mouse, "Stars".into());
         p.scenes.insert("Reserved".into(), Light::default());
-        p.startup_lighting.insert(Output::Mouse, "Stars".into());
+        p.startup_lighting.insert(Output::Mouse, grant("Stars"));
         e.load("Stars", p.timelines["Stars"].clone());
         assert!(!e.changed(&p));
         e.name = "Reserved".into();
@@ -350,7 +408,7 @@ mod tests {
         e.name = "Sky".into();
         p.write_timeline(&e).unwrap();
         assert_eq!(p.games["game.exe"].scenes[&Output::Mouse], "Sky");
-        assert_eq!(p.startup_lighting[&Output::Mouse], "Sky");
+        assert_eq!(p.startup_lighting[&Output::Mouse].name, "Sky");
         assert!(!p.timelines.contains_key("Stars"));
         p.remove_timeline("Sky");
         assert!(p.games["game.exe"].scenes.is_empty());
@@ -393,6 +451,63 @@ mod tests {
         assert!(app.desk.prefs.studio.pending.is_none());
         // The switch the user asked for went through.
         assert_eq!(app.desk.prefs.studio.origin, Some(Output::Mouse));
+    }
+
+    #[test]
+    fn invalid_or_failed_dialog_saves_keep_the_draft_and_pending_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        app.save_test_timeline("Taken", Default::default());
+        app.open_studio(Output::Dock);
+        app.desk.prefs.studio.draft.level = 88;
+        app.open_studio(Output::Mouse);
+        let frame = |app: &mut App, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 540.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.studio_dialog(ui.ctx()),
+            );
+        };
+        let key = |key, pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![Event::Text("Taken".into())]);
+        frame(&mut app, vec![key(Key::Enter, true)]);
+        assert_eq!(app.timelines()["Taken"].level, Timeline::default().level);
+        assert!(app.desk.prefs.studio.pending.is_some());
+        assert_eq!(app.desk.prefs.studio.draft.level, 88);
+        assert!(app.desk.message.is_none());
+        app.desk.prefs.studio.name = "New".into();
+        frame(&mut app, vec![key(Key::Enter, false)]);
+        let mut other = App::workspace(&ctx);
+        other.test_desktop(&dir);
+        other.save_test_timeline("Another", Default::default());
+        frame(&mut app, vec![key(Key::Enter, true)]);
+        assert!(app.desk.message.is_some(), "save conflict was reported");
+        assert!(matches!(
+            app.desk.prefs.studio.pending,
+            Some(Intent::New(Some(Output::Mouse)))
+        ));
+        assert!(!app.timelines().contains_key("New"));
+        assert_eq!(app.desk.prefs.studio.name, "New");
+        app.desk.message = None;
+        frame(&mut app, vec![key(Key::Enter, false)]);
+        frame(&mut app, vec![key(Key::Escape, true)]);
+        assert!(app.desk.prefs.studio.pending.is_none());
+        assert_eq!(app.desk.prefs.studio.origin, Some(Output::Dock));
+        assert_eq!(app.desk.prefs.studio.draft.level, 88);
     }
 
     #[test]

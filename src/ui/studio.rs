@@ -2,8 +2,10 @@
 use super::*;
 mod ambient;
 mod battery;
+mod devices;
 pub(super) use ambient::{ambient_notice, screen_region};
 mod selection;
+mod startup;
 use crate::catalog::{
     PRODUCTS,
     scenes::{self, Panel},
@@ -11,6 +13,7 @@ use crate::catalog::{
 };
 use crate::studio::{Group, Output, Program};
 pub(super) use selection::Choose;
+pub(super) use startup::Startup;
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Instant,
@@ -69,19 +72,26 @@ enum Pending {
 pub(super) struct State {
     ambient: ambient::Controls,
     battery: battery::Resume,
-    panels: BTreeMap<u16, Result<Panel, String>>,
+    panels: BTreeMap<u16, (Unit, Result<Panel, String>)>,
     probing: Option<(u16, Unit)>,
     token: u64,
     current: BTreeMap<u64, Run>,
     paused: BTreeMap<Output, Run>,
     pending: Option<Pending>,
     requested: BTreeMap<Output, Link>,
-    // Startup scenes are tried once, so a manual stop stays stopped.
-    launched: BTreeSet<Output>,
+    // Only loading desktop preferences at launch can arm these outputs.
+    pub(super) startup: BTreeSet<Output>,
     // A device page asked for this connection's lighting capabilities.
-    wanted: Option<u16>,
+    wanted: Option<(u16, Unit)>,
+    picker: Option<devices::Picker>,
+    revision: u64,
 }
 impl State {
+    pub(super) fn timelines_changed(&mut self) {
+        self.picker = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     fn running(&self, t: Output) -> Option<(u64, &Run)> {
         self.current
             .iter()
@@ -160,8 +170,18 @@ impl State {
     pub(super) fn refresh_panel(&mut self, pid: u16) {
         self.panels.remove(&pid);
     }
+    pub(super) fn check_panel_slot(&mut self, pid: u16, slot: Option<&Slot>) {
+        // The first explicit controls read can confirm an earlier Studio
+        // probe. Keep it while the slot and its identity are unchanged.
+        if let Some((_, Ok(panel))) = self.panels.get(&pid)
+            && panel.slot().is_some()
+            && panel.slot() != slot
+        {
+            self.refresh_panel(pid);
+        }
+    }
     pub(super) fn show_panel_error(&mut self, ui: &mut Ui, pid: u16) -> bool {
-        let Some(Err(reason)) = self.panels.get(&pid) else {
+        let Some((_, Err(reason))) = self.panels.get(&pid) else {
             return false;
         };
         caption(ui, notice(reason));
@@ -171,17 +191,17 @@ impl State {
         true
     }
     pub(super) fn retry(&mut self) {
-        self.panels.retain(|_, p| p.is_ok());
+        self.panels.retain(|_, (_, p)| p.is_ok());
     }
     // A manual preview can replace an unreadable startup effect. Clear
     // only its failed probe. A fresh read still has to verify every zone.
     pub(super) fn preview_succeeded(&mut self, pid: u16) {
-        if self.panels.get(&pid).is_some_and(Result::is_err) {
+        if matches!(self.panels.get(&pid), Some((_, Err(_)))) {
             self.panels.remove(&pid);
         }
     }
     pub(super) fn panel_status(&mut self, ui: &mut Ui) {
-        self.panels.retain(|pid, panel| {
+        self.panels.retain(|pid, (_, panel)| {
             if let Err(reason) = panel
                 && let Some(p) = PRODUCTS.get(pid)
             {
@@ -205,6 +225,7 @@ impl State {
             self.forget(Output::Mouse, pid);
             self.forget(Output::Dock, pid);
         } else {
+            self.refresh_panel(pid);
             self.forget(Output::Product(model), pid);
         }
     }
@@ -242,11 +263,28 @@ impl App {
             self.page,
             Screen::GamerRoom | Screen::Shortcuts | Screen::Games | Screen::LinkedDevices
         ) || self.desk.games_open;
+        let wanted = self.studio.wanted.take();
         for &pid in &self.hardware.connected {
-            if self.hardware.receiver_beside_cable(pid) {
-                // Drop an error cached before the cable was plugged in.
+            let Some(product) = PRODUCTS.get(&pid) else {
+                continue;
+            };
+            // Leave a deliberately selected receiver accessible.
+            if self.hardware.receiver_beside_cable(pid)
+                && self.hardware.profile_connection(product.model) != Some(pid)
+            {
                 self.studio.panels.remove(&pid);
                 continue;
+            }
+            let Some(unit) = self.hardware.arrival(pid) else {
+                continue;
+            };
+            if self
+                .studio
+                .panels
+                .get(&pid)
+                .is_some_and(|(old, _)| *old != unit)
+            {
+                self.studio.refresh_panel(pid);
             }
             let resume = self.battery_due(pid);
             if self.studio.panels.contains_key(&pid) {
@@ -259,10 +297,10 @@ impl App {
             if !scenes::candidate(pid) || !self.hardware.allows_lighting(pid) {
                 continue;
             }
-            let output = Output::Product(PRODUCTS[&pid].model);
+            let output = Output::Product(product.model);
             let accessory = self.page == Screen::Product
                 && self.product.opened(pid)
-                && (self.studio.wanted == Some(pid)
+                && (wanted == Some((pid, unit))
                     || crate::studio::quick::handles(pid)
                     || scenes::dock::supported(pid));
             if !editing
@@ -274,17 +312,13 @@ impl App {
                             || r.profile_lighting.contains_key(&output))
                 })
                 && !self.global_links().iter().any(|l| l.uses_output(output))
-                && (!self.startup_lighting().contains_key(&output)
-                    || self.studio.launched.contains(&output))
+                && !self.startup_panel_due(ctx, output, pid, unit)
             {
                 continue;
             }
             if self.playback.get(&pid).is_some_and(|s| s.blocks_inspect()) {
                 continue;
             }
-            let Some(unit) = self.hardware.arrival(pid) else {
-                continue;
-            };
             self.send(Job::Panel(pid));
             if self.pending.is_some() {
                 self.studio.probing = Some((pid, unit));
@@ -300,7 +334,7 @@ impl App {
             && self.hardware.arrival(pid) == Some(unit)
             && self.hardware.connected.contains(&pid)
         {
-            self.studio.panels.insert(pid, r);
+            self.studio.panels.insert(pid, (unit, r));
         }
     }
     fn prepared_panel(&self, model: u16) -> Option<Panel> {
@@ -330,12 +364,12 @@ impl App {
     }
     fn panel(&self, model: u16) -> Option<&Panel> {
         let pid = self.hardware.profile_connection(model)?;
-        self.studio
-            .panels
-            .get(&pid)?
-            .as_ref()
-            .ok()
-            .filter(|_| self.hardware.allows_lighting(pid))
+        let (unit, result) = self.studio.panels.get(&pid)?;
+        result.as_ref().ok().filter(|panel| {
+            panel.pid == pid
+                && self.hardware.allows_lighting(pid)
+                && self.hardware.arrival(pid).as_ref() == Some(unit)
+        })
     }
     pub(super) fn studio_zones(&self) -> BTreeMap<Output, Vec<(u8, &'static str)>> {
         let mut zones = BTreeMap::new();
@@ -436,7 +470,10 @@ impl App {
         };
         Some((pid, self.hardware.arrival(pid)?))
     }
-    fn play_scene(&mut self, mut run: Run) {
+    fn play_scene(&mut self, run: Run) {
+        self.queue_scene(run, None);
+    }
+    fn queue_scene(&mut self, mut run: Run, startup: Option<&Startup>) {
         if !self.scene_ready() || run.targets.is_empty() {
             return;
         }
@@ -475,7 +512,21 @@ impl App {
             replacing,
             start: run.start,
         };
-        self.send(Job::Scene(group, run.routes.values().copied().collect()));
+        let arrivals = run.routes.values().copied().collect();
+        let job = if let Some(approval) = startup {
+            if !group.replacing.is_empty() || group.targets.len() != 1 {
+                return;
+            }
+            let slot = if group.panels.is_empty() {
+                approval.slot.clone()
+            } else {
+                None
+            };
+            Job::StartupScene(group, arrivals, slot)
+        } else {
+            Job::Scene(group, arrivals)
+        };
+        self.send(job);
         if self.pending.is_some() {
             self.studio.pending = Some(Pending::Start(token, run));
         }
@@ -496,10 +547,30 @@ impl App {
         };
         self.battery_result(matches!(&op, Pending::Start(..)) && result.is_ok());
         match op {
-            Pending::Start(token, run) if result.is_ok() => {
-                self.notify_scene(&run.title);
-                self.msg = format!("Playing “{}”", run.title);
-                self.studio.started(token, run);
+            Pending::Start(token, mut run) if result.is_ok() => {
+                // Never give a replacement device an earlier arrival's Stop
+                // button or suspended scene after a late worker completion.
+                if !self.hardware.inventory_failed() {
+                    run.targets.retain(|target, _| {
+                        run.routes
+                            .get(target)
+                            .is_some_and(|&(pid, unit)| self.hardware.arrival(pid) == Some(unit))
+                    });
+                }
+                if !run.targets.is_empty() {
+                    self.notify_scene(&run.title);
+                    self.msg = format!("Playing “{}”", run.title);
+                    self.studio.started(token, run);
+                }
+            }
+            Pending::Start(_, run) if !run.game => {
+                for (target, (pid, unit)) in run.routes {
+                    if matches!(target, Output::Product(_))
+                        && self.hardware.arrival(pid) == Some(unit)
+                    {
+                        self.studio.refresh_panel(pid);
+                    }
+                }
             }
             // A failed preflight can leave the player running. Keep Stop
             // available until success or a confirmed change of worker tokens.
@@ -595,126 +666,6 @@ impl App {
                 true,
             );
         }
-    }
-    /// Start the scenes chosen for app startup as their devices become ready.
-    pub(super) fn poll_startup_lighting(&mut self) {
-        if self.closing
-            || self.stopped
-            || self.welcome.is_some()
-            || self.devices.current.is_some()
-            || !self.scene_ready()
-        {
-            return;
-        }
-        let next = self
-            .startup_lighting()
-            .iter()
-            .find(|&(&t, _)| !self.studio.launched.contains(&t) && self.can_play_target(t))
-            .map(|(&t, name)| (t, name.clone()));
-        let Some((target, name)) = next else {
-            return;
-        };
-        self.studio.launched.insert(target);
-        if self.playing_on(target) {
-            return;
-        }
-        if let Some(program) = self
-            .room_scenes()
-            .remove(&name)
-            .filter(|p| self.scene_supported(p, target))
-        {
-            self.start_scene(name, BTreeMap::from([(target, program)]), false);
-        }
-    }
-    pub(super) fn startup_lighting_controls(
-        &mut self,
-        ui: &mut Ui,
-        saved: Option<String>,
-        program: &Program,
-    ) {
-        let targets: Vec<_> = self
-            .scene_outputs()
-            .into_iter()
-            .filter(|&t| self.can_play_target(t) && self.scene_supported(program, t))
-            .collect();
-        for target in targets {
-            self.startup_checkbox(ui, target, saved.clone());
-        }
-    }
-    fn startup_checkbox(&mut self, ui: &mut Ui, target: Output, saved: Option<String>) {
-        let mut on = saved.is_some() && self.startup_lighting().get(&target) == saved.as_ref();
-        let label = trf!("Play on {0} when UnSynapsed opens", output_name(target));
-        if ui
-            .add_enabled(saved.is_some(), Checkbox::new(&mut on, label))
-            .changed()
-        {
-            // Ticking it must not start a second copy during this run.
-            self.studio.launched.insert(target);
-            self.save_startup_lighting(target, saved.filter(|_| on));
-        }
-    }
-    /// Play saved Studio timelines from a device's own Lighting page.
-    pub(super) fn device_scene_controls(&mut self, ui: &mut Ui, model: u16) {
-        if self.timelines().is_empty() {
-            return;
-        }
-        let target = Output::Product(model);
-        if self.panel(model).is_none() {
-            self.studio.wanted = self.hardware.profile_connection(model);
-            if let Some(pid) = self.studio.wanted {
-                self.studio.show_panel_error(ui, pid);
-            }
-            return;
-        }
-        let names: Vec<String> = self
-            .timelines()
-            .iter()
-            .filter(|&(_, t)| self.scene_supported(&Program::Layers(t.clone()), target))
-            .map(|(name, _)| name.clone())
-            .collect();
-        let playing = self
-            .studio
-            .running(target)
-            .map(|(_, run)| run.title.clone());
-        let id = Id::new(("device-scene", model));
-        let Some(mut name) = ui
-            .data(|d| d.get_temp::<String>(id))
-            .or_else(|| playing.clone())
-            .or_else(|| self.startup_lighting().get(&target).cloned())
-            .filter(|name| names.contains(name))
-            .or_else(|| names.first().cloned())
-        else {
-            return;
-        };
-        ComboBox::from_id_salt(id)
-            .width(220.)
-            .truncate()
-            .selected_text(name.as_str())
-            .show_ui(ui, |ui| {
-                for n in &names {
-                    ui.selectable_value(&mut name, n.clone(), n);
-                }
-            });
-        ui.data_mut(|d| d.insert_temp(id, name.clone()));
-        ui.horizontal_wrapped(|ui| {
-            let label = trf!("Play on {0}", output_name(target));
-            if ui
-                .add_enabled(self.scene_ready(), Button::new(label))
-                .clicked()
-                && let Some(t) = self.timelines().get(&name).cloned()
-            {
-                let targets = BTreeMap::from([(target, Program::Layers(t))]);
-                self.start_scene(name.clone(), targets, false);
-            }
-            if playing.is_some()
-                && ui
-                    .add_enabled(self.pending.is_none(), Button::new(tr("Stop")))
-                    .clicked()
-            {
-                self.stop_playing_on(target);
-            }
-        });
-        self.startup_checkbox(ui, target, Some(name));
     }
     pub(super) fn can_play_target(&self, t: Output) -> bool {
         if self.hardware.lighting_disabled {
@@ -825,11 +776,11 @@ impl App {
             self.stop_scene(id, None);
         }
     }
-    pub(super) fn scene_play_controls(&mut self, ui: &mut Ui, name: &str, program: Program) {
+    pub(super) fn scene_play_controls(&mut self, ui: &mut Ui, name: &str, program: &Program) {
         let targets: Vec<_> = self
             .scene_outputs()
             .into_iter()
-            .filter(|&t| self.can_play_target(t) && self.scene_supported(&program, t))
+            .filter(|&t| self.can_play_target(t) && self.scene_supported(program, t))
             .collect();
         if targets.is_empty() {
             return;
@@ -875,12 +826,20 @@ mod tests {
         let ctx = Context::default();
         let mut state = State::default();
         let hub = crate::catalog::oled::RECEIVER;
-        state
-            .panels
-            .insert(hub, Err("Headset not connected".into()));
-        state
-            .panels
-            .insert(0x55a, Err("The lighting target changed".into()));
+        state.panels.insert(
+            hub,
+            (
+                Unit::new(hub, b"hub", 1),
+                Err("Headset not connected".into()),
+            ),
+        );
+        state.panels.insert(
+            0x55a,
+            (
+                Unit::new(0x55a, b"headset", 1),
+                Err("The lighting target changed".into()),
+            ),
+        );
         let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
             ui.set_width(300.);
             assert!(!state.show_panel_error(ui, 0x567));
@@ -914,9 +873,13 @@ mod tests {
             app.hardware
                 .arrivals
                 .insert(pid, Unit::new(pid, b"test", 1));
-            app.studio
-                .panels
-                .insert(pid, Ok(Panel::static_sample(pid, zone)));
+            app.studio.panels.insert(
+                pid,
+                (
+                    app.hardware.arrivals[&pid],
+                    Ok(Panel::static_sample(pid, zone)),
+                ),
+            );
         }
         for (id, name, rgb) in [
             ("a.exe", "Files", [10, 20, 30]),
@@ -954,9 +917,10 @@ mod tests {
             app.game_lighting(&links, &effective(&links, &[], Some(&path)))
         };
         let key = Output::Product(keyboard);
-        app.studio
-            .panels
-            .insert(keyboard, Err("Unavailable".into()));
+        app.studio.panels.insert(
+            keyboard,
+            (app.hardware.arrivals[&keyboard], Err("Unavailable".into())),
+        );
         let active = resolve(&app, "a.exe");
         assert_eq!(active.len(), 2);
         assert!(!active.contains_key(&key));
@@ -1010,47 +974,82 @@ mod tests {
         }
         app.poll_panels(&Context::default());
         assert_eq!(app.studio.probing.map(|(pid, _)| pid), Some(0x298));
+        app.pending = None;
+        app.panel_result(0x298, Ok(Panel::static_sample(0x298, 5)));
+        app.hardware.select(0x296);
+        app.poll_panels(&Context::default());
+        assert_eq!(app.studio.probing.map(|(pid, _)| pid), Some(0x296));
+        app.pending = None;
+        app.panel_result(0x296, Ok(Panel::static_sample(0x296, 5)));
+        app.poll_panels(&Context::default());
+        assert_eq!(app.panel(0x298).map(|p| p.pid), Some(0x296));
+        app.hardware.select(0x298);
+        app.poll_panels(&Context::default());
+        assert_eq!(app.panel(0x298).map(|p| p.pid), Some(0x298));
+        assert!(!app.studio.panels.contains_key(&0x296));
     }
     #[test]
     fn a_lighting_page_asks_for_capabilities_only_when_timelines_exist() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        app.test_desktop(&dir);
+        let unit = Unit::new(0x22b, b"keypad", 1);
         app.hardware.connected = vec![0x22b];
+        app.hardware.arrivals.insert(0x22b, unit);
+        app.open_product(0x22b);
         let frame = |app: &mut App| {
             crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
-                app.device_scene_controls(ui, 0x22b)
+                app.device_scene_controls(ui, Output::Product(0x22b), 0x22b)
             });
         };
         frame(&mut app);
         assert_eq!(app.studio.wanted, None);
-        app.add_test_timeline("Stars");
+        app.save_test_timeline("Stars", Default::default());
         frame(&mut app);
-        assert_eq!(app.studio.wanted, Some(0x22b));
+        assert_eq!(app.studio.wanted, Some((0x22b, unit)));
         assert!(app.studio.pending.is_none(), "Opening a page plays nothing");
+        app.poll_panels(&ctx);
+        assert_eq!(app.studio.probing, Some((0x22b, unit)));
     }
     #[test]
     fn a_startup_scene_starts_once_when_its_device_is_ready() {
-        use crate::catalog::units::Unit;
         let dir = tempfile::tempdir().unwrap();
-        let mut app = App::workspace(&Context::default());
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
         app.test_desktop(&dir);
-        app.save_startup_lighting(Output::Mouse, Some("Stars".into()));
-        app.add_test_timeline("Stars");
-        let pid = route(app.pid).pid;
+        app.save_test_timeline("Stars", Default::default());
+        let unit = Unit::new(WIRED, b"mouse", 1);
+        assert!(app.save_startup_lighting(
+            Output::Mouse,
+            Some(Startup {
+                name: "Stars".into(),
+                endpoint: unit.folder(),
+                profile: None,
+                local: false,
+                slot: Some(Slot::named(1, "Default")),
+            })
+        ));
+        assert!(app.studio.startup.is_empty());
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        app.pid = WIRED;
+        app.hardware.connected.push(WIRED);
         app.hardware
             .arrivals
-            .insert(pid, Unit::new(pid, b"mouse", 1));
+            .insert(WIRED, Unit::new(WIRED, b"mouse", 2));
         // Not ready: nothing is attempted, so it can still start later.
-        app.poll_startup_lighting();
-        assert!(app.studio.launched.is_empty());
+        app.poll_startup_lighting(&ctx);
+        assert!(app.studio.startup.contains(&Output::Mouse));
+        assert!(app.studio.pending.is_none());
         app.online = true;
         app.snap.slot = 1;
         app.pending = None;
-        app.poll_startup_lighting();
+        app.poll_startup_lighting(&ctx);
         assert!(matches!(app.studio.pending, Some(Pending::Start(..))));
         app.studio.pending = None;
         app.pending = None;
-        app.poll_startup_lighting();
+        app.poll_startup_lighting(&ctx);
         assert!(app.studio.pending.is_none());
     }
     #[test]
